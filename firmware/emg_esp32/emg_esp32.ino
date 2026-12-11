@@ -1,5 +1,7 @@
 #include <math.h>
 #include <stdint.h>
+#include <Wire.h>
+#include <Adafruit_INA219.h>
 #include "model_data.h"
 
 float mu_cal[N_FEAT];
@@ -261,6 +263,99 @@ void run_all(bool use_int8) {
   report("Re-norm + last-layer fine-tuning", a, e[3], us, t_norm + t_hidden + t_ft);
 }
 
+Adafruit_INA219 ina219;
+
+float measure_avg_power_mw(int samples, int delay_ms) {
+  double sum = 0;
+  for (int i = 0; i < samples; i++) {
+    sum += ina219.getPower_mW();
+    delay(delay_ms);
+  }
+  return (float)(sum / samples);
+}
+
+void measure_mode_energy(bool use_int8, float p_idle) {
+  float x[N_FEAT];
+  normalize(&TEST_X[0], mu_cal, sd_cal, x);
+
+  const int N_TIME = 5000;
+  unsigned long t0 = micros();
+  for (int k = 0; k < N_TIME; k++) {
+    volatile int p = predict(x, use_int8, HEAD_FINETUNED);
+    (void)p;
+  }
+  float us_inf = (float)(micros() - t0) / N_TIME;
+
+  double p_sum = 0;
+  int n_p = 0;
+  const int N_PWR = 20000;
+  for (int k = 0; k < N_PWR; k++) {
+    volatile int p = predict(x, use_int8, HEAD_FINETUNED);
+    (void)p;
+    if (k % 200 == 0) {
+      p_sum += ina219.getPower_mW();
+      n_p++;
+    }
+  }
+  float p_inf = (float)(p_sum / n_p);
+  float e_inf_tot_uj = p_inf * (us_inf / 1000.0f);
+  float e_inf_dyn_uj = (p_inf - p_idle) * (us_inf / 1000.0f);
+
+  const int N_CAL_LOOP = 15;
+  t0 = micros();
+  for (int k = 0; k < N_CAL_LOOP; k++) {
+    calibrate_norm();
+    compute_hidden_cal(use_int8);
+    calibrate_finetune(use_int8);
+  }
+  float us_cal = (float)(micros() - t0) / N_CAL_LOOP;
+
+  p_sum = 0;
+  n_p = 0;
+  for (int k = 0; k < N_CAL_LOOP; k++) {
+    calibrate_norm();
+    compute_hidden_cal(use_int8);
+    calibrate_finetune(use_int8);
+    p_sum += ina219.getPower_mW();
+    n_p++;
+  }
+  float p_cal = (float)(p_sum / n_p);
+  float e_cal_tot_mj = p_cal * (us_cal / 1e6f);
+  float e_cal_dyn_mj = (p_cal - p_idle) * (us_cal / 1e6f);
+
+  Serial.println(use_int8 ? "--- Energy: INT8 ---" : "--- Energy: Float32 ---");
+  Serial.print("Inference (us): ");
+  Serial.print(us_inf, 1);
+  Serial.print(" | power (mW): ");
+  Serial.print(p_inf, 2);
+  Serial.print(" | E_total (uJ): ");
+  Serial.print(e_inf_tot_uj, 2);
+  Serial.print(" | E_dyn (uJ): ");
+  Serial.println(e_inf_dyn_uj, 2);
+  Serial.print("Calibration (us): ");
+  Serial.print(us_cal, 1);
+  Serial.print(" | power (mW): ");
+  Serial.print(p_cal, 2);
+  Serial.print(" | E_total (mJ): ");
+  Serial.print(e_cal_tot_mj, 3);
+  Serial.print(" | E_dyn (mJ): ");
+  Serial.println(e_cal_dyn_mj, 3);
+}
+
+void measure_energy() {
+  if (!ina219.begin()) {
+    Serial.println("INA219 not found, skipping power measurement");
+    return;
+  }
+  ina219.setCalibration_16V_400mA();
+  delay(500);
+  float p_idle = measure_avg_power_mw(100, 10);
+  Serial.print("Power idle (mW): ");
+  Serial.println(p_idle, 2);
+  measure_mode_energy(false, p_idle);
+  measure_mode_energy(true, p_idle);
+}
+
 void setup() {
   Serial.begin(115200);
   delay(2000);
@@ -318,6 +413,7 @@ void setup() {
   Serial.print(t_feat, 1);
   Serial.print(" us, max relative difference from Colab: ");
   Serial.println(max_err, 6);
+  measure_energy();
   Serial.println("Done");
 }
 
