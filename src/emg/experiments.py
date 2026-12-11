@@ -4,6 +4,7 @@ from sklearn.model_selection import train_test_split
 from .config import SEED, BUDGETS, TEST_FROM_REP, train_sessions, test_sessions
 from .models import zfit, zapply, new_model, acc, stack
 from .calibration import run_methods
+from .quantization import quantize_mlp
 
 
 def rq1(data, subject):
@@ -77,3 +78,44 @@ def board_methods_table(data, subject, q, pool):
     df = pd.DataFrame(rows, columns=['Session', 'Budget (reps)', 'Method', 'Float32', 'INT8'])
     summary = df.groupby(['Method', 'Budget (reps)'])[['Float32', 'INT8']].mean().round(2)
     return df, summary
+
+
+CHANNEL_SUBSETS = {
+    1: [0],
+    2: [0, 3],
+    4: [0, 2, 4, 6],
+    7: [0, 1, 2, 3, 4, 5, 6],
+    14: list(range(14)),
+}
+
+
+def subset_data(data, subject, ch_idx, n_feat=4):
+    n_ch = data[train_sessions(subject)[0]]['X'].shape[1] // n_feat
+    assert n_ch == 14
+    cols = []
+    for f in range(n_feat):
+        cols.extend([f * n_ch + c for c in ch_idx])
+    return {s: {'X': d['X'][:, cols], 'y': d['y'], 'rep': d['rep']} for s, d in data.items()}
+
+def rq4_channels(data, subject, n_feat=4):
+    rows = []
+    for n_ch, ch_idx in CHANNEL_SUBSETS.items():
+        sub = subset_data(data, subject, ch_idx, n_feat=n_feat)
+        Xtr, ytr = stack(sub, train_sessions(subject), 'X'), stack(sub, train_sessions(subject), 'y')
+        mu, sd = zfit(Xtr)
+        std_mlp = new_model('MLP').fit(zapply(Xtr, mu, sd), ytr)
+        models, X_sess = train_calibration_models(sub, subject)
+        q = quantize_mlp(models['MLP'], X_sess)
+        for s in test_sessions(subject):
+            X, y, r = sub[s]['X'], sub[s]['y'], sub[s]['rep']
+            test = r >= TEST_FROM_REP
+            none = acc(std_mlp, zapply(X[test], mu, sd), y[test])
+            rows.append([subject, n_ch, s, 0, 'Standard model', none, np.nan])
+            for b in [1, 4]:
+                cal = r <= b
+                mu_c, sd_c = zfit(X[cal])
+                res = run_methods(q, zapply(X[test], mu, sd), zapply(X[cal], mu_c, sd_c), y[cal],
+                                  zapply(X[test], mu_c, sd_c), y[test])
+                for method, (af, ai) in res.items():
+                    rows.append([subject, n_ch, s, b, method, af, ai])
+    return pd.DataFrame(rows, columns=['Subject', 'Channels', 'Session', 'Budget (reps)', 'Method', 'Float32', 'INT8'])
